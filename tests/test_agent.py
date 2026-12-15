@@ -117,15 +117,49 @@ class _MockGroqClient:
 class ToolsTestCase(unittest.TestCase):
     def test_get_tool_schemas_filtering(self) -> None:
         all_tools = get_tool_schemas()
-        self.assertEqual(len(all_tools), 4)
+        self.assertEqual(len(all_tools), 5)
         for tool in all_tools:
             props = tool["function"]["parameters"]["properties"]
             for prop_schema in props.values():
                 self.assertNotIn("minimum", prop_schema)
                 self.assertNotIn("maximum", prop_schema)
-        filtered = get_tool_schemas(["run_python", "web_search"])
+        filtered = get_tool_schemas(["run_python", "web_search", "get_weather"])
         names = {t["function"]["name"] for t in filtered}
-        self.assertEqual(names, {"run_python", "web_search"})
+        self.assertEqual(names, {"run_python", "web_search", "get_weather"})
+
+    def test_get_weather_for_korean_city(self) -> None:
+        from unittest.mock import patch
+
+        fake_forecast = {
+            "timezone": "Asia/Seoul",
+            "current": {
+                "time": "2026-12-15T15:00",
+                "temperature_2m": 3.5,
+                "apparent_temperature": 0.2,
+                "relative_humidity_2m": 52,
+                "precipitation": 0.0,
+                "weather_code": 1,
+                "wind_speed_10m": 11.2,
+            },
+            "daily": {
+                "time": ["2026-12-15", "2026-12-16"],
+                "weather_code": [1, 2],
+                "temperature_2m_min": [-3.0, -2.1],
+                "temperature_2m_max": [5.2, 6.4],
+                "precipitation_probability_max": [10, 20],
+                "precipitation_sum": [0.0, 0.0],
+                "wind_speed_10m_max": [15.0, 12.5],
+            },
+        }
+        with patch("agent.tools._http_get_json", return_value=fake_forecast):
+            res = execute_tool("get_weather", {"location": "경기도 안산시", "days": 2})
+        self.assertTrue(res.ok)
+        data = json.loads(res.output)
+        self.assertEqual(data["location"], "경기도 안산시")
+        self.assertEqual(data["current"]["condition"], "대체로 맑음")
+        self.assertEqual(len(data["daily_forecast"]), 2)
+        self.assertEqual(data["daily_forecast"][1]["date"], "2026-12-16")
+        self.assertEqual(data["daily_forecast"][1]["temp_max_c"], 6.4)
 
     def test_get_current_time(self) -> None:
         res = execute_tool("get_current_time", {"timezone": "Asia/Seoul"})
@@ -265,7 +299,7 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status_cfg, 200)
         cfg = json.loads(body_cfg)
         self.assertGreaterEqual(len(cfg["models"]), 4)
-        self.assertEqual(len(cfg["tools"]), 4)
+        self.assertEqual(len(cfg["tools"]), 5)
 
     def test_index_serves_html(self) -> None:
         status, body = _asgi_request("GET", "/")

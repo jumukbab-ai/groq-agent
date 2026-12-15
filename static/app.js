@@ -526,6 +526,10 @@
 
   function formatToolPreview(name, args) {
     if (!args || typeof args !== "object") return String(args || "");
+    if (name === "get_weather" && args.location) {
+      const days = args.days ? ` (${args.days}일 예보)` : "";
+      return `${args.location}${days}`;
+    }
     if (name === "web_search" && args.query) return `"${args.query}"`;
     if (name === "fetch_webpage" && args.url) return args.url;
     if (name === "get_current_time") return args.timezone || "Asia/Seoul";

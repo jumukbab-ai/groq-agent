@@ -82,6 +82,12 @@ TOOL_METADATA: list[dict[str, str]] = [
         "category": "code",
     },
     {
+        "name": "get_weather",
+        "label": "실시간 날씨",
+        "description": "전 세계 및 한국 도시의 현재 날씨와 7일 예보를 조회합니다.",
+        "category": "utility",
+    },
+    {
         "name": "get_current_time",
         "label": "현재 시각",
         "description": "지정한 시간대의 현재 날짜와 시각을 확인합니다.",
@@ -91,6 +97,32 @@ TOOL_METADATA: list[dict[str, str]] = [
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": (
+                "Get real-time current weather and up to 7-day daily forecast (temperature min/max, "
+                "feels-like, humidity, precipitation probability/amount, wind speed, weather condition) "
+                "for any city or region worldwide including Korean cities (e.g., '안산', '서울', '부산', 'Tokyo'). "
+                "ALWAYS use this tool first for any weather or forecast question instead of web_search."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "City or region name in Korean or English, e.g. '안산', '경기도 안산시', '서울', 'Tokyo'.",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Number of forecast days to include (default 3, up to 7).",
+                    },
+                },
+                "required": ["location"],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -324,45 +356,71 @@ def _ddg_html_search(query: str, max_results: int) -> list[dict[str, str]]:
 
 
 def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[dict[str, str]]]:
-    """Perform web search via DuckDuckGo."""
+    """Perform web search with multi-backend fallback to avoid cloud IP rate limits."""
     cleaned_query = (query or "").strip()
     if not cleaned_query:
         return False, json.dumps({"error": "Search query cannot be empty."}, ensure_ascii=False), []
 
     limit = max(1, min(int(max_results or 5), 10))
-    try:
-        if DDGS is not None:
-            with DDGS() as ddgs:
-                raw_results = list(ddgs.text(cleaned_query, max_results=limit))
-            results = [
-                {
-                    "title": item.get("title", ""),
-                    "url": item.get("href") or item.get("url", ""),
-                    "snippet": item.get("body") or item.get("snippet", ""),
-                }
-                for item in raw_results
-            ]
-        else:
-            results = _ddg_html_search(cleaned_query, limit)
+    has_korean = bool(re.search(r"[가-힣]", cleaned_query))
+    region = "kr-kr" if has_korean else "wt-wt"
+    last_error: Exception | None = None
+    results: list[dict[str, str]] = []
+    used_backend = "auto"
 
-        payload = {
-            "query": cleaned_query,
-            "count": len(results),
-            "results": results,
-        }
-        return True, _truncate(json.dumps(payload, ensure_ascii=False, indent=2)), []
-    except Exception as exc:
+    if DDGS is not None:
+        # Try multiple backends so datacenter IPs (e.g., Render) recover from single-engine rate limits
+        for backend in ("auto", "bing,brave,yahoo", "google,duckduckgo", "wikipedia"):
+            try:
+                with DDGS() as ddgs:
+                    try:
+                        raw_results = list(
+                            ddgs.text(cleaned_query, region=region, max_results=limit, backend=backend)
+                        )
+                    except TypeError:
+                        raw_results = list(ddgs.text(cleaned_query, max_results=limit))
+                if raw_results:
+                    results = [
+                        {
+                            "title": item.get("title", ""),
+                            "url": item.get("href") or item.get("url", ""),
+                            "snippet": item.get("body") or item.get("snippet", ""),
+                        }
+                        for item in raw_results
+                    ]
+                    used_backend = backend
+                    break
+            except Exception as exc:
+                last_error = exc
+                continue
+
+    if not results:
+        try:
+            results = _ddg_html_search(cleaned_query, limit)
+            used_backend = "ddg_html"
+        except Exception as exc:
+            last_error = last_error or exc
+
+    if not results and last_error is not None:
         return (
             False,
             json.dumps(
                 {
-                    "error": f"Web search failed: {exc}",
-                    "hint": "Network access may be restricted or rate-limited.",
+                    "error": f"Web search failed: {last_error}",
+                    "hint": "Search engine rate-limited or network restricted.",
                 },
                 ensure_ascii=False,
             ),
             [],
         )
+
+    payload = {
+        "query": cleaned_query,
+        "backend": used_backend,
+        "count": len(results),
+        "results": results,
+    }
+    return True, _truncate(json.dumps(payload, ensure_ascii=False, indent=2)), []
 
 
 def tool_fetch_webpage(url: str, max_chars: int = 5000) -> tuple[bool, str, list[dict[str, str]]]:
@@ -529,6 +587,199 @@ def tool_run_python(code: str, timeout: int = 15) -> tuple[bool, str, list[dict[
         return ok, json.dumps(payload, ensure_ascii=False, indent=2), artifacts
 
 
+_WMO_WEATHER_KO: dict[int, str] = {
+    0: "맑음",
+    1: "대체로 맑음",
+    2: "구름 조금",
+    3: "흐림",
+    45: "안개",
+    48: "짙은 서리 안개",
+    51: "약한 이슬비",
+    53: "이슬비",
+    55: "강한 이슬비",
+    56: "약한 어는 이슬비",
+    57: "강한 어는 이슬비",
+    61: "약한 비",
+    63: "비",
+    65: "강한 비",
+    66: "약한 어는 비",
+    67: "강한 어는 비",
+    71: "약한 눈",
+    73: "눈",
+    75: "강한 눈",
+    77: "싸락눈",
+    80: "약한 소나기",
+    81: "소나기",
+    82: "강한 소나기",
+    85: "약한 눈보라",
+    86: "강한 눈보라",
+    95: "뇌우",
+    96: "우박을 동반한 뇌우",
+    99: "강한 우박을 동반한 뇌우",
+}
+
+_KOREA_CITY_COORDS: dict[str, tuple[str, float, float]] = {
+    "서울": ("서울특별시", 37.5665, 126.9780),
+    "안산": ("경기도 안산시", 37.3219, 126.8309),
+    "수원": ("경기도 수원시", 37.2636, 127.0286),
+    "인천": ("인천광역시", 37.4563, 126.7052),
+    "성남": ("경기도 성남시", 37.4201, 127.1262),
+    "용인": ("경기도 용인시", 37.2411, 127.1776),
+    "고양": ("경기도 고양시", 37.6584, 126.8320),
+    "부천": ("경기도 부천시", 37.5034, 126.7660),
+    "안양": ("경기도 안양시", 37.3943, 126.9568),
+    "화성": ("경기도 화성시", 37.1995, 126.8312),
+    "평택": ("경기도 평택시", 36.9921, 127.1129),
+    "시흥": ("경기도 시흥시", 37.3800, 126.8030),
+    "부산": ("부산광역시", 35.1796, 129.0756),
+    "대구": ("대구광역시", 35.8714, 128.6014),
+    "대전": ("대전광역시", 36.3504, 127.3845),
+    "광주": ("광주광역시", 35.1595, 126.8526),
+    "울산": ("울산광역시", 35.5384, 129.3114),
+    "세종": ("세종특별자치시", 36.4800, 127.2890),
+    "제주": ("제주특별자치도", 33.4996, 126.5312),
+    "청주": ("충청북도 청주시", 36.6424, 127.4890),
+    "전주": ("전북특별자치도 전주시", 35.8242, 127.1480),
+    "천안": ("충청남도 천안시", 36.8151, 127.1139),
+    "창원": ("경상남도 창원시", 35.2280, 128.6811),
+    "포항": ("경상북도 포항시", 36.0190, 129.3435),
+    "춘천": ("강원특별자치도 춘천시", 37.8813, 127.7298),
+    "강릉": ("강원특별자치도 강릉시", 37.7519, 128.8761),
+}
+
+
+def _http_get_json(url: str, timeout: float = 10.0) -> dict[str, Any]:
+    headers = {"User-Agent": "GroqAgentBot/1.0", "Accept": "application/json"}
+    if httpx is not None:
+        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            return resp.json()
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _resolve_location(location: str) -> tuple[str, float, float] | None:
+    cleaned = (location or "").strip()
+    if not cleaned:
+        return None
+
+    # Check major Korean city coordinates first for fast, accurate local resolution
+    normalized = re.sub(r"(특별시|광역시|특별자치시|특별자치도|경기도|강원도|충청북도|충청남도|전라북도|전라남도|경상북도|경상남도|제주도)\s*", "", cleaned)
+    normalized = re.sub(r"(시|군|구)$", "", normalized).strip()
+    if normalized in _KOREA_CITY_COORDS:
+        return _KOREA_CITY_COORDS[normalized]
+    for key, val in _KOREA_CITY_COORDS.items():
+        if key in cleaned:
+            return val
+
+    # Fall back to Open-Meteo Geocoding API for any city worldwide
+    candidates = [cleaned]
+    if normalized and normalized != cleaned:
+        candidates.append(normalized)
+
+    for candidate in candidates:
+        for lang in ("ko", "en"):
+            q = urllib.parse.urlencode({"name": candidate, "count": 5, "language": lang, "format": "json"})
+            try:
+                data = _http_get_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}", timeout=8.0)
+                items = data.get("results") or []
+                if items:
+                    best = items[0]
+                    parts = [best.get("name", candidate), best.get("admin1", ""), best.get("country", "")]
+                    label = ", ".join(p for p in parts if p)
+                    return label, float(best["latitude"]), float(best["longitude"])
+            except Exception:
+                continue
+    return None
+
+
+def tool_get_weather(location: str, days: int = 3) -> tuple[bool, str, list[dict[str, str]]]:
+    """Fetch current weather and daily forecast from Open-Meteo (free, no API key required)."""
+    cleaned = (location or "").strip()
+    if not cleaned:
+        return False, json.dumps({"error": "Location cannot be empty."}, ensure_ascii=False), []
+
+    resolved = _resolve_location(cleaned)
+    if resolved is None:
+        return (
+            False,
+            json.dumps({"error": f"위치 '{cleaned}'의 좌표를 찾지 못했습니다. 도시 이름을 영문이나 한국어 시/군 단위로 입력해 주세요."}, ensure_ascii=False),
+            [],
+        )
+
+    loc_name, lat, lon = resolved
+    forecast_days = max(1, min(int(days or 3), 7))
+    params = urllib.parse.urlencode(
+        {
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max",
+            "timezone": "auto",
+            "forecast_days": forecast_days,
+        }
+    )
+
+    try:
+        data = _http_get_json(f"https://api.open-meteo.com/v1/forecast?{params}", timeout=10.0)
+    except Exception as exc:
+        return False, json.dumps({"error": f"날씨 API 조회 실패: {exc}", "location": loc_name}, ensure_ascii=False), []
+
+    current_raw = data.get("current") or {}
+    daily_raw = data.get("daily") or {}
+    weekdays_ko = ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]
+
+    daily_list: list[dict[str, Any]] = []
+    dates = daily_raw.get("time") or []
+    codes = daily_raw.get("weather_code") or []
+    t_max = daily_raw.get("temperature_2m_max") or []
+    t_min = daily_raw.get("temperature_2m_min") or []
+    p_prob = daily_raw.get("precipitation_probability_max") or []
+    p_sum = daily_raw.get("precipitation_sum") or []
+    w_max = daily_raw.get("wind_speed_10m_max") or []
+
+    for i, d_str in enumerate(dates):
+        try:
+            weekday = weekdays_ko[datetime.strptime(d_str, "%Y-%m-%d").weekday()]
+        except Exception:
+            weekday = ""
+        code = codes[i] if i < len(codes) else None
+        daily_list.append(
+            {
+                "date": d_str,
+                "weekday": weekday,
+                "condition": _WMO_WEATHER_KO.get(code, f"코드 {code}") if code is not None else "알 수 없음",
+                "temp_min_c": t_min[i] if i < len(t_min) else None,
+                "temp_max_c": t_max[i] if i < len(t_max) else None,
+                "precipitation_probability_max_pct": p_prob[i] if i < len(p_prob) else None,
+                "precipitation_sum_mm": p_sum[i] if i < len(p_sum) else None,
+                "wind_speed_max_kmh": w_max[i] if i < len(w_max) else None,
+            }
+        )
+
+    cur_code = current_raw.get("weather_code")
+    payload = {
+        "source": "Open-Meteo",
+        "location": loc_name,
+        "latitude": lat,
+        "longitude": lon,
+        "timezone": data.get("timezone", "Asia/Seoul"),
+        "current": {
+            "time": current_raw.get("time"),
+            "condition": _WMO_WEATHER_KO.get(cur_code, f"코드 {cur_code}") if cur_code is not None else "알 수 없음",
+            "temperature_c": current_raw.get("temperature_2m"),
+            "apparent_temperature_c": current_raw.get("apparent_temperature"),
+            "humidity_pct": current_raw.get("relative_humidity_2m"),
+            "precipitation_mm": current_raw.get("precipitation"),
+            "wind_speed_kmh": current_raw.get("wind_speed_10m"),
+        },
+        "daily_forecast": daily_list,
+    }
+    return True, json.dumps(payload, ensure_ascii=False, indent=2), []
+
+
 def tool_get_current_time(timezone: str = "Asia/Seoul") -> tuple[bool, str, list[dict[str, str]]]:
     """Return current date and time in the requested IANA timezone."""
     tz_name = (timezone or "Asia/Seoul").strip()
@@ -551,6 +802,7 @@ def tool_get_current_time(timezone: str = "Asia/Seoul") -> tuple[bool, str, list
 
 
 _TOOL_DISPATCH = {
+    "get_weather": tool_get_weather,
     "web_search": tool_web_search,
     "fetch_webpage": tool_fetch_webpage,
     "run_python": tool_run_python,
