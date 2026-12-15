@@ -109,9 +109,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum number of results to return (1-8, default 5).",
-                        "minimum": 1,
-                        "maximum": 8,
+                        "description": "Maximum number of results to return (default 5, clamped to 1-10).",
                     },
                 },
                 "required": ["query"],
@@ -136,8 +134,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "max_chars": {
                         "type": "integer",
                         "description": "Maximum characters of text to return (default 5000).",
-                        "minimum": 500,
-                        "maximum": 12000,
                     },
                 },
                 "required": ["url"],
@@ -163,9 +159,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Execution timeout in seconds (1-30, default 15).",
-                        "minimum": 1,
-                        "maximum": 30,
+                        "description": "Execution timeout in seconds (default 15, max 30).",
                     },
                 },
                 "required": ["code"],
@@ -335,7 +329,7 @@ def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[d
     if not cleaned_query:
         return False, json.dumps({"error": "Search query cannot be empty."}, ensure_ascii=False), []
 
-    limit = max(1, min(int(max_results or 5), 8))
+    limit = max(1, min(int(max_results or 5), 10))
     try:
         if DDGS is not None:
             with DDGS() as ddgs:

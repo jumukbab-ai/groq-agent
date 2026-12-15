@@ -409,23 +409,20 @@ class GroqAgent:
                         "message": f"Groq API 요청 한도(Rate Limit)에 도달했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
                     }
                     return
-                except BadRequestError as exc:
-                    # Groq models occasionally emit malformed tool calls (400 tool_use_failed);
-                    # retry once cleanly without tools so the user still gets a valid answer.
-                    if "tool_use_failed" in str(exc) and not retried_tool_use_failed and "tools" in request_kwargs:
+                except (BadRequestError, APIConnectionError, APIError) as exc:
+                    err_lower = str(exc).lower()
+                    is_tool_validation_err = (
+                        "tool_use_failed" in err_lower or "tool call validation failed" in err_lower
+                    )
+                    if is_tool_validation_err and not retried_tool_use_failed and "tools" in request_kwargs:
                         retried_tool_use_failed = True
                         request_kwargs.pop("tools", None)
                         request_kwargs.pop("tool_choice", None)
                         continue
+                    prefix = "Groq API 요청 오류" if isinstance(exc, BadRequestError) else "Groq API 통신 오류"
                     yield {
                         "type": "error",
-                        "message": f"Groq API 요청 오류: {exc}",
-                    }
-                    return
-                except (APIConnectionError, APIError) as exc:
-                    yield {
-                        "type": "error",
-                        "message": f"Groq API 통신 오류: {exc}",
+                        "message": f"{prefix}: {exc}",
                     }
                     return
                 except Exception as exc:

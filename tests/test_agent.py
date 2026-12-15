@@ -118,6 +118,11 @@ class ToolsTestCase(unittest.TestCase):
     def test_get_tool_schemas_filtering(self) -> None:
         all_tools = get_tool_schemas()
         self.assertEqual(len(all_tools), 4)
+        for tool in all_tools:
+            props = tool["function"]["parameters"]["properties"]
+            for prop_schema in props.values():
+                self.assertNotIn("minimum", prop_schema)
+                self.assertNotIn("maximum", prop_schema)
         filtered = get_tool_schemas(["run_python", "web_search"])
         names = {t["function"]["name"] for t in filtered}
         self.assertEqual(names, {"run_python", "web_search"})
@@ -204,6 +209,23 @@ class AgentLoopTestCase(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("tools", calls[0])
         self.assertNotIn("tools", calls[1])
+
+    def test_retries_on_api_error_tool_validation_failed(self) -> None:
+        from agent.core import APIError
+
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise APIError("Tool call validation failed: parameters for tool web_search did not match schema")
+            return iter([_make_chunk(content="검증 오류 재시도 완료")])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+        agent = GroqAgent(model="openai/gpt-oss-120b", client=client)
+        text, _ = agent.run("최신 뉴스 검색해줘")
+        self.assertEqual(text, "검증 오류 재시도 완료")
+        self.assertEqual(len(calls), 2)
 
     def test_parallel_tool_calls_with_same_index_do_not_merge(self) -> None:
         calls = []
