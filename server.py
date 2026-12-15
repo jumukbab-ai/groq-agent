@@ -290,45 +290,48 @@ async def chat(req: ChatRequest) -> StreamingResponse:
     effective_api_key = (req.api_key or "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
 
     def event_generator():
-        if req.demo_mode:
-            for event in _run_demo_stream(history, req.message, req.model, req.enabled_tools):
+        try:
+            if req.demo_mode:
+                for event in _run_demo_stream(history, req.message, req.model, req.enabled_tools):
+                    if event["type"] == "done":
+                        SESSIONS[req.session_id] = event["messages"]
+                        yield _sse({"type": "done"})
+                    else:
+                        yield _sse(event)
+                return
+
+            if not effective_api_key:
+                yield _sse(
+                    {
+                        "type": "error",
+                        "message": (
+                            "GROQ_API_KEY가 설정되어 있지 않습니다. 좌측 사이드바에서 Groq API 키를 입력하거나 "
+                            "`.env` 파일에 추가해 주세요. 키 없이 UI와 로컬 도구를 먼저 체험하려면 '데모 모드'를 켤 수 있습니다."
+                        ),
+                    }
+                )
+                return
+
+            agent = GroqAgent(
+                api_key=effective_api_key,
+                model=req.model,
+                enabled_tools=req.enabled_tools,
+                temperature=req.temperature,
+            )
+            for event in agent.run_stream(history, req.message):
                 if event["type"] == "done":
                     SESSIONS[req.session_id] = event["messages"]
                     yield _sse({"type": "done"})
                 else:
                     yield _sse(event)
-            return
-
-        if not effective_api_key:
-            yield _sse(
-                {
-                    "type": "error",
-                    "message": (
-                        "GROQ_API_KEY가 설정되어 있지 않습니다. 좌측 사이드바에서 Groq API 키를 입력하거나 "
-                        "`.env` 파일에 추가해 주세요. 키 없이 UI와 로컬 도구를 먼저 체험하려면 '데모 모드'를 켤 수 있습니다."
-                    ),
-                }
-            )
-            return
-
-        agent = GroqAgent(
-            api_key=effective_api_key,
-            model=req.model,
-            enabled_tools=req.enabled_tools,
-            temperature=req.temperature,
-        )
-        for event in agent.run_stream(history, req.message):
-            if event["type"] == "done":
-                SESSIONS[req.session_id] = event["messages"]
-                yield _sse({"type": "done"})
-            else:
-                yield _sse(event)
+        except Exception as exc:
+            yield _sse({"type": "error", "message": f"서버 처리 오류: {exc}"})
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

@@ -186,6 +186,52 @@ class AgentLoopTestCase(unittest.TestCase):
         self.assertGreater(metrics_evt["tokens_per_sec"], 0)
         self.assertEqual(len(mock_client.calls), 2)
 
+    def test_retries_on_tool_use_failed_bad_request(self) -> None:
+        from agent.core import BadRequestError
+
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise BadRequestError("tool_use_failed: failed to call a function")
+            return iter([_make_chunk(content="정상 재시도 답변입니다.")])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+        agent = GroqAgent(model="openai/gpt-oss-120b", client=client)
+        text, _ = agent.run("테스트 질문")
+        self.assertEqual(text, "정상 재시도 답변입니다.")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("tools", calls[0])
+        self.assertNotIn("tools", calls[1])
+
+    def test_parallel_tool_calls_with_same_index_do_not_merge(self) -> None:
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                tc1 = SimpleNamespace(
+                    index=0,
+                    id="call_a",
+                    function=SimpleNamespace(name="get_current_time", arguments='{"timezone": "Asia/Seoul"}'),
+                )
+                tc2 = SimpleNamespace(
+                    index=0,
+                    id="call_b",
+                    function=SimpleNamespace(name="run_python", arguments='{"code": "print(2 + 2)"}'),
+                )
+                return iter([_make_chunk(tool_calls=[tc1]), _make_chunk(tool_calls=[tc2])])
+            return iter([_make_chunk(content="두 도구 모두 정상 실행됨")])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+        agent = GroqAgent(model="openai/gpt-oss-120b", client=client)
+        events = list(agent.run_stream([], "시간과 2+2 알려줘"))
+        tool_results = [e for e in events if e["type"] == "tool_result"]
+        self.assertEqual(len(tool_results), 2)
+        self.assertTrue(all(r["ok"] for r in tool_results))
+        self.assertEqual({r["name"] for r in tool_results}, {"get_current_time", "run_python"})
+
 
 class ServerTestCase(unittest.TestCase):
     def test_health_and_config(self) -> None:

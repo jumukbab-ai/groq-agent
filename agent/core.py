@@ -317,96 +317,123 @@ class GroqAgent:
 
             iter_start = time.perf_counter()
             content_parts: list[str] = []
+            reasoning_parts: list[str] = []
             tool_calls_acc: dict[int, dict[str, Any]] = {}
             usage_info: dict[str, Any] | None = None
+            retried_tool_use_failed = False
 
-            try:
-                stream = self.client.chat.completions.create(**request_kwargs)
-                for chunk in stream:
-                    x_groq = getattr(chunk, "x_groq", None)
-                    if x_groq is not None and getattr(x_groq, "usage", None) is not None:
-                        u = x_groq.usage
-                        usage_info = {
-                            "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
-                            "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
-                            "completion_time": getattr(u, "completion_time", 0.0) or 0.0,
-                        }
-                    elif getattr(chunk, "usage", None) is not None:
-                        u = chunk.usage
-                        usage_info = {
-                            "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
-                            "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
-                            "completion_time": getattr(u, "completion_time", 0.0) or 0.0,
-                        }
+            while True:
+                content_parts.clear()
+                reasoning_parts.clear()
+                tool_calls_acc.clear()
+                usage_info = None
 
-                    choices = getattr(chunk, "choices", None)
-                    if not choices:
+                try:
+                    stream = self.client.chat.completions.create(**request_kwargs)
+                    for chunk in stream:
+                        x_groq = getattr(chunk, "x_groq", None)
+                        if x_groq is not None and getattr(x_groq, "usage", None) is not None:
+                            u = x_groq.usage
+                            usage_info = {
+                                "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
+                                "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
+                                "completion_time": getattr(u, "completion_time", 0.0) or 0.0,
+                            }
+                        elif getattr(chunk, "usage", None) is not None:
+                            u = chunk.usage
+                            usage_info = {
+                                "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
+                                "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
+                                "completion_time": getattr(u, "completion_time", 0.0) or 0.0,
+                            }
+
+                        choices = getattr(chunk, "choices", None)
+                        if not choices:
+                            continue
+
+                        delta = getattr(choices[0], "delta", None)
+                        if delta is None:
+                            continue
+
+                        reasoning_piece = getattr(delta, "reasoning", None)
+                        if reasoning_piece:
+                            reasoning_parts.append(reasoning_piece)
+                            yield {"type": "reasoning_delta", "content": reasoning_piece}
+
+                        text_piece = getattr(delta, "content", None)
+                        if text_piece:
+                            content_parts.append(text_piece)
+                            yield {"type": "assistant_delta", "content": text_piece}
+
+                        delta_tcs = getattr(delta, "tool_calls", None)
+                        if delta_tcs:
+                            for tc in delta_tcs:
+                                raw_idx = getattr(tc, "index", None)
+                                tc_id = getattr(tc, "id", None) or ""
+                                if raw_idx is None:
+                                    idx = max(tool_calls_acc.keys(), default=-1) + 1 if tc_id else max(tool_calls_acc.keys(), default=0)
+                                else:
+                                    idx = int(raw_idx)
+                                    # Guard against providers emitting distinct tool calls with the same index
+                                    existing = tool_calls_acc.get(idx)
+                                    if existing and tc_id and existing["id"] and existing["id"] != tc_id:
+                                        idx = max(tool_calls_acc.keys()) + 1
+
+                                entry = tool_calls_acc.setdefault(
+                                    idx,
+                                    {
+                                        "id": "",
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    },
+                                )
+                                if tc_id:
+                                    entry["id"] = tc_id
+                                fn = getattr(tc, "function", None)
+                                if fn is not None:
+                                    if getattr(fn, "name", None):
+                                        entry["function"]["name"] += fn.name
+                                    if getattr(fn, "arguments", None):
+                                        entry["function"]["arguments"] += fn.arguments
+                    break
+
+                except AuthenticationError:
+                    yield {
+                        "type": "error",
+                        "message": "Groq API 키가 유효하지 않습니다. API 키를 확인한 뒤 다시 시도해 주세요.",
+                    }
+                    return
+                except RateLimitError as exc:
+                    yield {
+                        "type": "error",
+                        "message": f"Groq API 요청 한도(Rate Limit)에 도달했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                    }
+                    return
+                except BadRequestError as exc:
+                    # Groq models occasionally emit malformed tool calls (400 tool_use_failed);
+                    # retry once cleanly without tools so the user still gets a valid answer.
+                    if "tool_use_failed" in str(exc) and not retried_tool_use_failed and "tools" in request_kwargs:
+                        retried_tool_use_failed = True
+                        request_kwargs.pop("tools", None)
+                        request_kwargs.pop("tool_choice", None)
                         continue
-
-                    delta = getattr(choices[0], "delta", None)
-                    if delta is None:
-                        continue
-
-                    reasoning_piece = getattr(delta, "reasoning", None)
-                    if reasoning_piece:
-                        yield {"type": "reasoning_delta", "content": reasoning_piece}
-
-                    text_piece = getattr(delta, "content", None)
-                    if text_piece:
-                        content_parts.append(text_piece)
-                        yield {"type": "assistant_delta", "content": text_piece}
-
-                    delta_tcs = getattr(delta, "tool_calls", None)
-                    if delta_tcs:
-                        for tc in delta_tcs:
-                            idx = getattr(tc, "index", 0) or 0
-                            entry = tool_calls_acc.setdefault(
-                                idx,
-                                {
-                                    "id": "",
-                                    "type": "function",
-                                    "function": {"name": "", "arguments": ""},
-                                },
-                            )
-                            if getattr(tc, "id", None):
-                                entry["id"] = tc.id
-                            fn = getattr(tc, "function", None)
-                            if fn is not None:
-                                if getattr(fn, "name", None):
-                                    entry["function"]["name"] += fn.name
-                                if getattr(fn, "arguments", None):
-                                    entry["function"]["arguments"] += fn.arguments
-
-            except AuthenticationError:
-                yield {
-                    "type": "error",
-                    "message": "Groq API 키가 유효하지 않습니다. API 키를 확인한 뒤 다시 시도해 주세요.",
-                }
-                return
-            except RateLimitError as exc:
-                yield {
-                    "type": "error",
-                    "message": f"Groq API 요청 한도(Rate Limit)에 도달했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
-                }
-                return
-            except BadRequestError as exc:
-                yield {
-                    "type": "error",
-                    "message": f"Groq API 요청 오류: {exc}",
-                }
-                return
-            except (APIConnectionError, APIError) as exc:
-                yield {
-                    "type": "error",
-                    "message": f"Groq API 통신 오류: {exc}",
-                }
-                return
-            except Exception as exc:
-                yield {
-                    "type": "error",
-                    "message": f"예기치 않은 오류가 발생했습니다: {exc}",
-                }
-                return
+                    yield {
+                        "type": "error",
+                        "message": f"Groq API 요청 오류: {exc}",
+                    }
+                    return
+                except (APIConnectionError, APIError) as exc:
+                    yield {
+                        "type": "error",
+                        "message": f"Groq API 통신 오류: {exc}",
+                    }
+                    return
+                except Exception as exc:
+                    yield {
+                        "type": "error",
+                        "message": f"예기치 않은 오류가 발생했습니다: {exc}",
+                    }
+                    return
 
             iter_elapsed = time.perf_counter() - iter_start
             if usage_info:
@@ -417,7 +444,11 @@ class GroqAgent:
                 total_completion_time += iter_elapsed
 
             full_content = "".join(content_parts)
-            ordered_tool_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
+            ordered_tool_calls = [
+                tool_calls_acc[k]
+                for k in sorted(tool_calls_acc.keys())
+                if tool_calls_acc[k]["function"]["name"]
+            ]
 
             if ordered_tool_calls:
                 for i, tc in enumerate(ordered_tool_calls):
@@ -427,7 +458,7 @@ class GroqAgent:
                 messages.append(
                     {
                         "role": "assistant",
-                        "content": full_content or "",
+                        "content": full_content if full_content else None,
                         "tool_calls": ordered_tool_calls,
                     }
                 )
@@ -468,6 +499,14 @@ class GroqAgent:
                         }
                     )
                 continue
+
+            # Guard against rare empty content from reasoning models
+            if not full_content.strip():
+                if reasoning_parts:
+                    full_content = "모델이 내부 추론만 반환하고 최종 답변을 비워 두었습니다. 위의 '추론 과정 보기'를 확인하거나 다시 질문해 주세요."
+                else:
+                    full_content = "모델로부터 빈 응답이 반환되었습니다. 다른 모델로 전환하거나 다시 시도해 주세요."
+                yield {"type": "assistant_delta", "content": full_content}
 
             messages.append({"role": "assistant", "content": full_content})
             total_elapsed = time.perf_counter() - overall_start

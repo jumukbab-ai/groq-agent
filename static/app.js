@@ -707,62 +707,85 @@
       const reader = res.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buffer = "";
+      let receivedError = false;
+
+      const processChunk = (chunk) => {
+        const dataLines = chunk
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length === 0) return;
+        const jsonStr = dataLines.join("\n");
+        if (!jsonStr || jsonStr === "[DONE]") return;
+
+        let evt;
+        try {
+          evt = JSON.parse(jsonStr);
+        } catch {
+          return;
+        }
+
+        if (evt.type === "iteration_start") {
+          turn.thinkingEl.innerHTML = `<span class="spinner"></span><span>단계 ${evt.iteration} 추론 중…</span>`;
+        } else if (evt.type === "reasoning_delta") {
+          turn.reasoningBox.hidden = false;
+          turn.rawReasoning += evt.content || "";
+          turn.reasoningContent.textContent = turn.rawReasoning;
+        } else if (evt.type === "tool_call") {
+          turn.thinkingEl.innerHTML = `<span class="spinner"></span><span>${escapeHtml(evt.name)} 실행 중…</span>`;
+          addToolCallCard(turn, evt);
+        } else if (evt.type === "tool_result") {
+          updateToolResultCard(turn, evt);
+        } else if (evt.type === "assistant_delta") {
+          turn.rawMarkdown += evt.content || "";
+          turn.bodyEl.innerHTML = renderMarkdown(turn.rawMarkdown);
+          wireCopyButtons(turn.bodyEl);
+          scrollToBottom();
+        } else if (evt.type === "metrics") {
+          const parts = [evt.model];
+          if (evt.tokens_per_sec > 0) parts.push(`${evt.tokens_per_sec} tok/s`);
+          if (evt.total_tokens > 0) parts.push(`${evt.total_tokens} tokens`);
+          parts.push(`${evt.elapsed_sec}s`);
+          turn.metricsEl.textContent = parts.join(" · ");
+          turn.metricsEl.hidden = false;
+        } else if (evt.type === "error") {
+          receivedError = true;
+          const errBox = document.createElement("div");
+          errBox.className = "error-banner";
+          errBox.textContent = evt.message || "오류가 발생했습니다.";
+          turn.bodyEl.appendChild(errBox);
+        } else if (evt.type === "done") {
+          turn.thinkingEl.hidden = true;
+        }
+      };
 
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const chunks = buffer.split("\n\n");
-        buffer = chunks.pop() || "";
-
-        for (const chunk of chunks) {
-          const line = chunk
-            .split("\n")
-            .find((l) => l.startsWith("data:"));
-          if (!line) continue;
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr) continue;
-
-          let evt;
-          try {
-            evt = JSON.parse(jsonStr);
-          } catch {
-            continue;
-          }
-
-          if (evt.type === "iteration_start") {
-            turn.thinkingEl.innerHTML = `<span class="spinner"></span><span>단계 ${evt.iteration} 추론 중…</span>`;
-          } else if (evt.type === "reasoning_delta") {
-            turn.reasoningBox.hidden = false;
-            turn.rawReasoning += evt.content || "";
-            turn.reasoningContent.textContent = turn.rawReasoning;
-          } else if (evt.type === "tool_call") {
-            turn.thinkingEl.innerHTML = `<span class="spinner"></span><span>${escapeHtml(evt.name)} 실행 중…</span>`;
-            addToolCallCard(turn, evt);
-          } else if (evt.type === "tool_result") {
-            updateToolResultCard(turn, evt);
-          } else if (evt.type === "assistant_delta") {
-            turn.rawMarkdown += evt.content || "";
-            turn.bodyEl.innerHTML = renderMarkdown(turn.rawMarkdown);
-            wireCopyButtons(turn.bodyEl);
-            scrollToBottom();
-          } else if (evt.type === "metrics") {
-            const parts = [evt.model];
-            if (evt.tokens_per_sec > 0) parts.push(`${evt.tokens_per_sec} tok/s`);
-            if (evt.total_tokens > 0) parts.push(`${evt.total_tokens} tokens`);
-            parts.push(`${evt.elapsed_sec}s`);
-            turn.metricsEl.textContent = parts.join(" · ");
-            turn.metricsEl.hidden = false;
-          } else if (evt.type === "error") {
-            const errBox = document.createElement("div");
-            errBox.className = "error-banner";
-            errBox.textContent = evt.message || "오류가 발생했습니다.";
-            turn.bodyEl.appendChild(errBox);
-          } else if (evt.type === "done") {
-            turn.thinkingEl.hidden = true;
-          }
+        if (value) {
+          buffer += decoder.decode(value, { stream: !done });
+        } else if (done) {
+          buffer += decoder.decode();
         }
+
+        const chunks = buffer.split(/\r?\n\r?\n/);
+        buffer = chunks.pop() || "";
+        for (const chunk of chunks) {
+          processChunk(chunk);
+        }
+
+        if (done) {
+          if (buffer.trim()) {
+            processChunk(buffer);
+          }
+          break;
+        }
+      }
+
+      if (!receivedError && !turn.rawMarkdown.trim() && turn.toolCardMap.size === 0) {
+        const errBox = document.createElement("div");
+        errBox.className = "error-banner";
+        errBox.textContent = "서버에서 응답 내용을 받지 못했습니다. API 키 상태나 선택한 모델을 확인한 뒤 다시 시도해 주세요.";
+        turn.bodyEl.appendChild(errBox);
       }
     } catch (err) {
       if (err.name === "AbortError") {
