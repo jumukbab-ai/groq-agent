@@ -261,7 +261,7 @@ class GroqAgent:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         enabled_tools: list[str] | None = None,
         temperature: float = 0.4,
-        max_iterations: int = 8,
+        max_iterations: int = 6,
         client: Any | None = None,
     ) -> None:
         self.api_key = api_key or os.environ.get("GROQ_API_KEY", "")
@@ -284,9 +284,64 @@ class GroqAgent:
         return self._client
 
     def _prepare_messages(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if history and history[0].get("role") == "system":
-            return list(history)
-        return [{"role": "system", "content": self.system_prompt}, *history]
+        """Build clean history with latest system prompt and compact past turns.
+
+        Dropping raw tool dumps from earlier completed turns keeps requests well
+        within Groq Free Tier TPM limits (e.g., 8,000 TPM) and prevents stale
+        tool-call patterns from biasing new turns.
+        """
+        compact_past: list[dict[str, Any]] = []
+        for msg in history:
+            role = msg.get("role")
+            if role == "user":
+                content = str(msg.get("content") or "")
+                compact_past.append({"role": "user", "content": content[:1500]})
+            elif role == "assistant" and not msg.get("tool_calls"):
+                content = str(msg.get("content") or "").strip()
+                if content:
+                    compact_past.append({"role": "assistant", "content": content[:1500]})
+
+        # Keep at most the last 8 prior user/assistant messages
+        compact_past = compact_past[-8:]
+        return [{"role": "system", "content": self.system_prompt}, *compact_past]
+
+    @staticmethod
+    def _compact_messages_for_budget(
+        messages: list[dict[str, Any]],
+        max_chars: int = 11000,
+    ) -> list[dict[str, Any]]:
+        """Trim older turns / tool payloads if serialized size exceeds budget."""
+        trimmed = [dict(m) for m in messages]
+
+        def _size(msgs: list[dict[str, Any]]) -> int:
+            return sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs)
+
+        # Find index of the latest user message (start of the current turn)
+        last_user_idx = 0
+        for i in range(len(trimmed) - 1, -1, -1):
+            if trimmed[i].get("role") == "user":
+                last_user_idx = i
+                break
+
+        # 1. Drop oldest prior-turn messages before last_user_idx
+        while _size(trimmed) > max_chars and last_user_idx > 1:
+            trimmed.pop(1)
+            last_user_idx -= 1
+
+        # 2. If still over budget inside current turn, truncate older tool results
+        if _size(trimmed) > max_chars:
+            tool_indices = [i for i in range(last_user_idx + 1, len(trimmed)) if trimmed[i].get("role") == "tool"]
+            for idx in tool_indices[:-1]:
+                content = str(trimmed[idx].get("content") or "")
+                if len(content) > 600:
+                    trimmed[idx]["content"] = content[:600] + "\n... [compacted for token budget]"
+            if _size(trimmed) > max_chars and tool_indices:
+                last_t = tool_indices[-1]
+                content = str(trimmed[last_t].get("content") or "")
+                if len(content) > 2000:
+                    trimmed[last_t]["content"] = content[:2000] + "\n... [compacted for token budget]"
+
+        return trimmed
 
     def run_stream(
         self,
@@ -306,13 +361,17 @@ class GroqAgent:
         for iteration in range(1, self.max_iterations + 1):
             yield {"type": "iteration_start", "iteration": iteration, "model": self.model}
 
+            is_final_iteration = iteration == self.max_iterations
+            request_messages = self._compact_messages_for_budget(messages)
+
             request_kwargs: dict[str, Any] = {
                 "model": self.model,
-                "messages": messages,
+                "messages": request_messages,
                 "temperature": self.temperature,
                 "stream": True,
             }
-            if tools:
+            # On the last iteration, omit tools so the model synthesizes a final answer
+            if tools and not is_final_iteration:
                 request_kwargs["tools"] = tools
                 request_kwargs["tool_choice"] = "auto"
 
@@ -322,6 +381,7 @@ class GroqAgent:
             tool_calls_acc: dict[int, dict[str, Any]] = {}
             usage_info: dict[str, Any] | None = None
             retried_tool_use_failed = False
+            retried_too_large = False
 
             while True:
                 content_parts.clear()
@@ -404,14 +464,21 @@ class GroqAgent:
                         "message": "Groq API 키가 유효하지 않습니다. API 키를 확인한 뒤 다시 시도해 주세요.",
                     }
                     return
-                except RateLimitError as exc:
-                    yield {
-                        "type": "error",
-                        "message": f"Groq API 요청 한도(Rate Limit)에 도달했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
-                    }
-                    return
-                except (BadRequestError, APIConnectionError, APIError) as exc:
+                except (RateLimitError, BadRequestError, APIConnectionError, APIError) as exc:
                     err_lower = str(exc).lower()
+                    is_too_large = "413" in err_lower or "request too large" in err_lower
+                    if is_too_large and not retried_too_large:
+                        retried_too_large = True
+                        request_kwargs["messages"] = self._compact_messages_for_budget(messages, max_chars=5500)
+                        request_kwargs.pop("tools", None)
+                        request_kwargs.pop("tool_choice", None)
+                        continue
+                    if isinstance(exc, RateLimitError):
+                        yield {
+                            "type": "error",
+                            "message": f"Groq API 요청 한도(Rate Limit)에 도달했습니다. 잠시 후 다시 시도해 주세요. ({exc})",
+                        }
+                        return
                     is_tool_validation_err = (
                         "tool_use_failed" in err_lower or "tool call validation failed" in err_lower
                     )

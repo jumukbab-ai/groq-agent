@@ -128,9 +128,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "web_search",
             "description": (
-                "Search the web for real-time, recent, or factual information. "
-                "Use this when the user asks about current events, news, documentation, "
-                "prices, or facts you are uncertain about."
+                "Search the web for real-time news, recent events, documentation, or general facts. "
+                "Do NOT use this for weather, temperature, or rain forecasts — ALWAYS use get_weather instead. "
+                "Make at most 1-2 focused searches rather than repeating similar queries."
             ),
             "parameters": {
                 "type": "object",
@@ -141,7 +141,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "max_results": {
                         "type": "integer",
-                        "description": "Maximum number of results to return (default 5, clamped to 1-10).",
+                        "description": "Maximum number of results to return (default 4).",
                     },
                 },
                 "required": ["query"],
@@ -154,7 +154,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "fetch_webpage",
             "description": (
                 "Fetch a public HTTP/HTTPS webpage and extract its main readable text content. "
-                "Use after web_search or when the user provides a URL to summarize or inspect."
+                "Use only when a snippet is insufficient; avoid JavaScript-heavy portals like Naver Search."
             ),
             "parameters": {
                 "type": "object",
@@ -165,7 +165,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     },
                     "max_chars": {
                         "type": "integer",
-                        "description": "Maximum characters of text to return (default 5000).",
+                        "description": "Maximum characters of text to return (default 2500).",
                     },
                 },
                 "required": ["url"],
@@ -355,13 +355,13 @@ def _ddg_html_search(query: str, max_results: int) -> list[dict[str, str]]:
     return results
 
 
-def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[dict[str, str]]]:
+def tool_web_search(query: str, max_results: int = 4) -> tuple[bool, str, list[dict[str, str]]]:
     """Perform web search with multi-backend fallback to avoid cloud IP rate limits."""
     cleaned_query = (query or "").strip()
     if not cleaned_query:
         return False, json.dumps({"error": "Search query cannot be empty."}, ensure_ascii=False), []
 
-    limit = max(1, min(int(max_results or 5), 10))
+    limit = max(1, min(int(max_results or 4), 6))
     has_korean = bool(re.search(r"[가-힣]", cleaned_query))
     region = "kr-kr" if has_korean else "wt-wt"
     last_error: Exception | None = None
@@ -382,9 +382,9 @@ def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[d
                 if raw_results:
                     results = [
                         {
-                            "title": item.get("title", ""),
+                            "title": (item.get("title") or "")[:120],
                             "url": item.get("href") or item.get("url", ""),
-                            "snippet": item.get("body") or item.get("snippet", ""),
+                            "snippet": (item.get("body") or item.get("snippet") or "")[:220],
                         }
                         for item in raw_results
                     ]
@@ -396,7 +396,15 @@ def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[d
 
     if not results:
         try:
-            results = _ddg_html_search(cleaned_query, limit)
+            raw_html = _ddg_html_search(cleaned_query, limit)
+            results = [
+                {
+                    "title": r["title"][:120],
+                    "url": r["url"],
+                    "snippet": r["snippet"][:220],
+                }
+                for r in raw_html
+            ]
             used_backend = "ddg_html"
         except Exception as exc:
             last_error = last_error or exc
@@ -420,16 +428,16 @@ def tool_web_search(query: str, max_results: int = 5) -> tuple[bool, str, list[d
         "count": len(results),
         "results": results,
     }
-    return True, _truncate(json.dumps(payload, ensure_ascii=False, indent=2)), []
+    return True, _truncate(json.dumps(payload, ensure_ascii=False, indent=2), 2400), []
 
 
-def tool_fetch_webpage(url: str, max_chars: int = 5000) -> tuple[bool, str, list[dict[str, str]]]:
+def tool_fetch_webpage(url: str, max_chars: int = 2500) -> tuple[bool, str, list[dict[str, str]]]:
     """Fetch a public webpage and extract cleaned readable text."""
     safe, reason = _is_safe_public_url(url)
     if not safe:
         return False, json.dumps({"error": reason, "url": url}, ensure_ascii=False), []
 
-    char_limit = max(500, min(int(max_chars or 5000), 12000))
+    char_limit = max(500, min(int(max_chars or 2500), 4000))
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; GroqAgentBot/1.0; +https://groq.com)",
         "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",

@@ -288,6 +288,46 @@ class AgentLoopTestCase(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in tool_results))
         self.assertEqual({r["name"] for r in tool_results}, {"get_current_time", "run_python"})
 
+    def test_strips_stale_tool_dumps_and_refreshes_system_prompt(self) -> None:
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            return iter([_make_chunk(content="간결한 답변")])
+
+        stale_history = [
+            {"role": "system", "content": "OLD STALE PROMPT"},
+            {"role": "user", "content": "이전 질문"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "web_search", "content": "x" * 9000},
+            {"role": "assistant", "content": "이전 최종 답변"},
+        ]
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+        agent = GroqAgent(model="openai/gpt-oss-120b", client=client)
+        text, _ = agent.run("내일 안산 날씨는?", history=stale_history)
+        self.assertEqual(text, "간결한 답변")
+        sent_messages = calls[0]["messages"]
+        self.assertIn("get_weather", sent_messages[0]["content"])
+        self.assertTrue(all(m["role"] != "tool" for m in sent_messages))
+
+    def test_retries_compactly_on_413_request_too_large(self) -> None:
+        from agent.core import APIError
+
+        calls = []
+
+        def _create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise APIError("Error code: 413 - Request too large for model on tokens per minute (TPM): Limit 8000")
+            return iter([_make_chunk(content="토큰 축소 후 정상 응답")])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+        agent = GroqAgent(model="openai/gpt-oss-120b", client=client)
+        text, _ = agent.run("긴 대화 이어서 답변해줘")
+        self.assertEqual(text, "토큰 축소 후 정상 응답")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("tools", calls[1])
+
 
 class ServerTestCase(unittest.TestCase):
     def test_health_and_config(self) -> None:
